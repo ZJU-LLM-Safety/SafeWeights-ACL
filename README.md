@@ -207,4 +207,13 @@ python trainer.py \
 
 **Towards Identification and Intervention of Safety-Critical Parameters in Large Language Models**
 
-（可在论文正式 BibTeX 条目确定后补充到此处）
+ ```
+@inproceedings{qi2026towards,
+  title={Towards identification and intervention of safety-critical parameters in large language models},
+  author={Qi, Weiwei and Wu, Zefeng and Zheng, Tianhang and Zhang, Zikang and Jia, Xiaojun and Qin, Zhan and Ren, Kui},
+  booktitle={Findings of the Association for Computational Linguistics: ACL 2026},
+  pages={32293--32312},
+  year={2026}
+}
+```
+
