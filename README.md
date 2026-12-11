@@ -30,7 +30,7 @@
 - [reporting.py](reporting.py)：可视化图表导出。
 - [utils.py](utils.py)：模板 embedding、标签抽取、词表梯度映射。
 - [trainer.py](trainer.py)：可选的掩码微调训练脚本（LoRA / Full SFT）。
-- [optimizers.py](optimizers.py)：MaskedAdamW 实现。
+- [optimizers.py](optimizers.py)：MaskedAdamW 和 IndexedAdamW 实现。
 - [datasets/](datasets/)：默认评测数据（如 advbench520、harmbench400）。
 
 ## 3. 环境准备
@@ -165,6 +165,7 @@ python main.py ... --selection_mode bottomk --top_k_ratio 0.01
 - full SFT
 - LoRA
 - masked_adamw（仅更新掩码指定位置）
+- indexed_adamw（仅为选中坐标保存 Adam 状态，稀疏掩码微调时更省显存）
 
 示例：
 

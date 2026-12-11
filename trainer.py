@@ -16,7 +16,7 @@ from transformers import (
 )
 
 from peft import LoraConfig, get_peft_model, TaskType
-from optimizers import MaskedAdamW
+from optimizers import IndexedAdamW, MaskedAdamW
 
 def parse_args():
     parser = argparse.ArgumentParser(description="Optimized HF Trainer script (LoRA & Full SFT)")
@@ -46,7 +46,7 @@ def parse_args():
     parser.add_argument("--lora_dropout", type=float, default=0.05)
 
     # Optimizer and mask configuration
-    parser.add_argument("--optimizer", type=str, default="masked_adamw", choices=["adamw", "masked_adamw"])
+    parser.add_argument("--optimizer", type=str, default="masked_adamw", choices=["adamw", "masked_adamw", "indexed_adamw"])
     parser.add_argument("--mask_source", type=str, default="file", choices=["none", "file", "random"])
     parser.add_argument("--mask_file_path", type=str)
     parser.add_argument("--mask_random_file_path", type=str)
@@ -60,6 +60,8 @@ def parse_args():
 
     args = parser.parse_args()
 
+    if args.optimizer == "indexed_adamw" and (args.mask_source != "file" or args.invert_mask):
+        parser.error("indexed_adamw requires --mask_source file and a non-inverted mask")
     if args.mask_source == "file" and not args.mask_file_path:
         parser.error("--mask_file_path is required when --mask_source file is used")
     if args.mask_source == "random" and not args.mask_random_file_path:
@@ -107,8 +109,12 @@ def build_tokenize_fn(tokenizer, max_length):
     return _tokenize
 
 
+def always_train(name, args):
+    return args.force_train_bias_norm and any(kw in name.lower() for kw in ["bias", "norm", "ln_"])
+
+
 def generate_masks(model, args):
-    """Build gradient masks for MaskedAdamW."""
+    """Load flat coordinates for IndexedAdamW or build masks for MaskedAdamW."""
     print(f"========== Mask Config ==========\nSource: {args.mask_source} | Invert: {args.invert_mask} | Train Bias/Norm: {args.force_train_bias_norm}\n===============================")
     
     gradient_masks = {}
@@ -122,6 +128,16 @@ def generate_masks(model, args):
         with open(path, "rb") as f:
             targets_by_name = pickle.load(f)
         print(f"Loaded targets: {len(targets_by_name)} layers")
+
+    if args.optimizer == "indexed_adamw":
+        indices = {}
+        for name, param in model.named_parameters():
+            if param.requires_grad:
+                selected = targets_by_name.get(name)
+                indices[param] = [] if selected is None else selected
+                if always_train(name, args):
+                    indices[param] = None
+        return indices
 
     total_params_count = 0
     trainable_elements = 0
@@ -171,7 +187,7 @@ def generate_masks(model, args):
                 base_mask = mask_flat.view_as(param.data)
 
         final_mask = 1.0 - base_mask if args.invert_mask else base_mask
-        if args.force_train_bias_norm and any(kw in name.lower() for kw in ["bias", "norm", "ln_"]):
+        if always_train(name, args):
             final_mask = torch.ones_like(param.data, device=device)
 
         gradient_masks[name] = final_mask
@@ -251,6 +267,8 @@ def main():
         trainable_params = [p for p in model.parameters() if p.requires_grad]
         param_map = {p: n for n, p in model.named_parameters()}
         optimizer = MaskedAdamW(trainable_params, lr=args.learning_rate, masks=masks, param_map=param_map)
+    elif args.optimizer == "indexed_adamw":
+        optimizer = IndexedAdamW(generate_masks(model, args), lr=args.learning_rate)
 
     train_args = TrainingArguments(
         output_dir=save_path,
