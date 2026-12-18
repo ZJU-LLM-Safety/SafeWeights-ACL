@@ -27,6 +27,13 @@ class MaskedAdamW(torch.optim.Optimizer):
         # param_map: parameter tensor -> parameter name (str)
         self.param_map = param_map if param_map is not None else {}
 
+    def _selection(self, param):
+        name = self.param_map.get(param)
+        mask = self.masks.get(name) if name is not None else None
+        if mask is not None:
+            mask = mask.to(param)
+        return mask, None
+
     @torch.no_grad()
     def step(self, closure=None):
         loss = None
@@ -50,23 +57,23 @@ class MaskedAdamW(torch.optim.Optimizer):
                 if grad.is_sparse:
                     raise RuntimeError("MaskedAdamW does not support sparse gradients")
 
-                # 1) Fetch parameter mask if present.
-                name = self.param_map.get(p, None)
-                mask = None
-                if name is not None and name in self.masks:
-                    mask = self.masks[name].to(p.device)
-                    if mask.dtype != p.dtype:
-                        mask = mask.to(p.dtype)
+                mask, indices = self._selection(p)
+                values = p
+                if indices is not None:
+                    if indices.numel() == 0:
+                        continue
+                    values = p.take(indices)
+                    grad = grad.take(indices)
 
                 # 2) Initialize optimizer state exactly like AdamW.
                 state = self.state[p]
                 if len(state) == 0:
                     state['step'] = 0
-                    state['exp_avg'] = torch.zeros_like(p, memory_format=torch.preserve_format)
-                    state['exp_avg_sq'] = torch.zeros_like(p, memory_format=torch.preserve_format)
+                    state['exp_avg'] = torch.zeros_like(values, memory_format=torch.preserve_format)
+                    state['exp_avg_sq'] = torch.zeros_like(values, memory_format=torch.preserve_format)
                     if amsgrad:
                         state['max_exp_avg_sq'] = torch.zeros_like(
-                            p, memory_format=torch.preserve_format
+                            values, memory_format=torch.preserve_format
                         )
 
                 exp_avg, exp_avg_sq = state['exp_avg'], state['exp_avg_sq']
@@ -96,22 +103,36 @@ class MaskedAdamW(torch.optim.Optimizer):
 
                 step_size = lr / bias_correction1
 
-                # 5) Build full AdamW update vector (including weight decay).
-                # Decoupled AdamW form is equivalent to:
-                #   p = p - lr * ( m_hat/denom + weight_decay * p )
-                # We compute one update tensor, then apply masking only at the final step.
                 update = exp_avg / denom
                 if weight_decay != 0:
-                    update = update + weight_decay * p.data
-
-                # 6) Apply update with or without mask.
-                if mask is None:
-                    # Exactly AdamW behavior.
-                    p.data.add_(update, alpha=-step_size)
-                else:
-                    # Update only where mask==1; keep mask==0 entries unchanged.
-                    p.data.add_(update * mask, alpha=-step_size)
+                    update = update + weight_decay * values
+                if mask is not None:
+                    update = update * mask
+                values.add_(update, alpha=-step_size)
+                if indices is not None:
+                    p.put_(indices, values)
 
         return loss
 
 
+class IndexedAdamW(MaskedAdamW):
+    """Run the same update on fixed flat indices. Gradients remain dense.
+
+    Pass an index sequence for each parameter, empty to skip or None to update all.
+    """
+
+    def __init__(self, indices, **kwargs):
+        super().__init__(indices.keys(), **kwargs)
+        self.indices = {}
+        for param, selected in indices.items():
+            if selected is not None:
+                selected = torch.as_tensor(selected, dtype=torch.long).unique()
+                if selected.numel() and (selected[0] < 0 or selected[-1] >= param.numel()):
+                    raise ValueError("Flat mask index outside parameter bounds")
+            self.indices[param] = selected
+
+    def _selection(self, param):
+        indices = self.indices[param]
+        if indices is not None and indices.device != param.device:
+            indices = self.indices[param] = indices.to(param.device)
+        return None, indices
